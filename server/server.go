@@ -5,6 +5,7 @@ import (
 	"flag"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/xiaoqidun/qqwry"
 	"github.com/xiaoqidun/qqwry/assets"
@@ -30,9 +31,13 @@ func main() {
 }
 
 func IpAPI(writer http.ResponseWriter, request *http.Request) {
-	ip := request.URL.Path[4:]
+	ip := strings.TrimPrefix(request.URL.Path, "/ip/")
 	if ip == "" {
-		ip, _, _ = net.SplitHostPort(request.RemoteAddr)
+		if host, _, err := net.SplitHostPort(request.RemoteAddr); err == nil {
+			ip = host
+		} else {
+			ip = request.RemoteAddr
+		}
 	}
 	response := &resp{}
 	location, err := qqwry.QueryIP(ip)
@@ -42,6 +47,7 @@ func IpAPI(writer http.ResponseWriter, request *http.Request) {
 		response.Data = location
 		response.Success = true
 	}
+	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	b, _ := json.MarshalIndent(response, "", "  ")
 	_, _ = writer.Write(b)
 }

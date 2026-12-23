@@ -1,141 +1,241 @@
 package qqwry
 
 import (
+	"bytes"
 	"encoding/binary"
-	"errors"
-	"net"
-	"strings"
+	"math"
+	"net/netip"
+	"sync"
+	"time"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 )
 
 const (
-	indexLen      = 7
+	datIndexLen   = 7
 	redirectMode1 = 0x01
 	redirectMode2 = 0x02
 )
+
+var (
+	cz88Flag           = []byte("CZ88.NET")
+	gb18030DecoderPool = sync.Pool{
+		New: func() any {
+			return &gb18030Decoder{dec: simplifiedchinese.GB18030.NewDecoder()}
+		},
+	}
+)
+
+// gb18030Decoder 可复用的GB18030解码器与缓冲区
+type gb18030Decoder struct {
+	dec *encoding.Decoder
+	buf [256]byte
+}
+
+// datEngine 纯Go原生DAT格式IP查询引擎
+type datEngine struct {
+	data       []byte
+	dataLen    uint32
+	indexStart uint32
+	indexCount uint32
+}
+
+// isValidDATHeader 校验字节切片是否满足纯真DAT文件头与索引表约束
+// 入参: body 数据库原始字节切片
+// 返回: bool 是否合法
+func isValidDATHeader(body []byte) bool {
+	if len(body) < 8 || uint64(len(body)) > math.MaxUint32 {
+		return false
+	}
+	dataLen := uint32(len(body))
+	indexStart := binary.LittleEndian.Uint32(body[0:4])
+	indexEnd := binary.LittleEndian.Uint32(body[4:8])
+	return indexStart <= indexEnd && uint64(indexEnd)+datIndexLen <= uint64(dataLen) && (indexEnd-indexStart)%datIndexLen == 0
+}
+
+// newDATEngine 创建并校验DAT格式IP查询引擎
+// 入参: body DAT数据库原始字节切片
+// 返回: *datEngine 引擎实例, error 校验错误
+func newDATEngine(body []byte) (*datEngine, error) {
+	if !isValidDATHeader(body) {
+		return nil, ErrInvalidData
+	}
+	dataLen := uint32(len(body))
+	indexStart := binary.LittleEndian.Uint32(body[0:4])
+	indexEnd := binary.LittleEndian.Uint32(body[4:8])
+	return &datEngine{
+		data:       body,
+		dataLen:    dataLen,
+		indexStart: indexStart,
+		indexCount: (indexEnd-indexStart)/datIndexLen + 1,
+	}, nil
+}
 
 // byte3ToUInt32 将3字节切片转换为uint32
 // 入参: data 3字节切片
 // 返回: uint32 转换后的值
 func byte3ToUInt32(data []byte) uint32 {
-	i := uint32(data[0]) & 0xff
-	i |= (uint32(data[1]) << 8) & 0xff00
-	i |= (uint32(data[2]) << 16) & 0xff0000
-	return i
+	return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16
 }
 
-// gb18030Decode 将GB18030编码解码为UTF-8
+// isASCII 判断字节切片是否为纯ASCII编码
+// 入参: src 字节切片
+// 返回: bool 是否纯ASCII
+func isASCII(src []byte) bool {
+	for _, b := range src {
+		if b >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// gb18030Decode 将GB18030编码解码为去除首尾空白的UTF-8字符串
 // 入参: src GB18030编码的字节切片
 // 返回: string UTF-8编码的字符串
 func gb18030Decode(src []byte) string {
-	d, _, _ := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), src)
-	return string(d)
+	if len(src) == 0 {
+		return ""
+	}
+	if isASCII(src) {
+		return string(bytes.TrimSpace(src))
+	}
+	d := gb18030DecoderPool.Get().(*gb18030Decoder)
+	d.dec.Reset()
+	nDst, _, err := d.dec.Transform(d.buf[:], src, true)
+	if err == nil {
+		out := string(bytes.TrimSpace(d.buf[:nDst]))
+		gb18030DecoderPool.Put(d)
+		return out
+	}
+	d.dec.Reset()
+	outBytes, _, _ := transform.Bytes(d.dec, src)
+	gb18030DecoderPool.Put(d)
+	return string(bytes.TrimSpace(outBytes))
 }
 
-// queryIPDat 从DAT数据库查询IP
-// 入参: ipv4 IPv4地址
-// 返回: location 位置信息, err 错误信息
-func (c *Client) queryIPDat(ipv4 string) (location *Location, err error) {
-	ip := net.ParseIP(ipv4).To4()
-	if ip == nil {
-		return nil, errors.New("ip is not ipv4")
+// format 返回DAT格式标识
+// 返回: string 格式标识
+func (e *datEngine) format() string {
+	return FormatDAT
+}
+
+// buildTime 返回DAT构建时间（DAT格式不含时间戳，返回零值）
+// 返回: time.Time 零值时间
+func (e *datEngine) buildTime() time.Time {
+	return time.Time{}
+}
+
+// supportsIPv4 返回DAT格式支持IPv4
+// 返回: bool true
+func (e *datEngine) supportsIPv4() bool {
+	return true
+}
+
+// supportsIPv6 返回DAT格式不支持IPv6
+// 返回: bool false
+func (e *datEngine) supportsIPv6() bool {
+	return false
+}
+
+// readUint24 读取指定偏移处的3字节无符号整数
+// 入参: pos 偏移位置
+// 返回: val 数值, ok 是否合法
+func (e *datEngine) readUint24(pos uint32) (val uint32, ok bool) {
+	if pos > e.dataLen || e.dataLen-pos < 3 {
+		return 0, false
 	}
-	ip32 := binary.BigEndian.Uint32(ip)
-	posA := binary.LittleEndian.Uint32(c.data[:4])
-	posZ := binary.LittleEndian.Uint32(c.data[4:8])
-	var offset uint32 = 0
-	for {
-		mid := posA + (((posZ-posA)/indexLen)>>1)*indexLen
-		buf := c.data[mid : mid+indexLen]
-		_ip := binary.LittleEndian.Uint32(buf[:4])
-		if posZ-posA == indexLen {
-			offset = byte3ToUInt32(buf[4:])
-			buf = c.data[mid+indexLen : mid+indexLen+indexLen]
-			if ip32 < binary.LittleEndian.Uint32(buf[:4]) {
-				break
-			} else {
-				offset = 0
-				break
-			}
-		}
-		if _ip > ip32 {
-			posZ = mid
-		} else if _ip < ip32 {
-			posA = mid
-		} else if _ip == ip32 {
-			offset = byte3ToUInt32(buf[4:])
-			break
+	return byte3ToUInt32(e.data[pos : pos+3]), true
+}
+
+// readBytes 读取指定偏移处以0结尾的字节切片
+// 入参: pos 偏移位置
+// 返回: data 字节切片, next 下一个偏移位置
+func (e *datEngine) readBytes(pos uint32) (data []byte, next uint32) {
+	if pos >= e.dataLen {
+		return nil, e.dataLen
+	}
+	end := bytes.IndexByte(e.data[pos:], 0)
+	if end < 0 {
+		return e.data[pos:], e.dataLen
+	}
+	return e.data[pos : pos+uint32(end)], pos + uint32(end) + 1
+}
+
+// query 从DAT数据库查询IP位置信息
+// 入参: addr 已解析的IP地址, rawIP 原始IP字符串
+// 返回: Location 位置信息, error 查询错误
+func (e *datEngine) query(addr netip.Addr, rawIP string) (Location, error) {
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return Location{}, ErrInvalidIPv4
+	}
+	ip4 := addr.As4()
+	ip32 := binary.BigEndian.Uint32(ip4[:])
+	low, high := uint32(0), e.indexCount-1
+	for low < high {
+		mid := low + (high-low+1)>>1
+		pos := e.indexStart + mid*datIndexLen
+		if binary.LittleEndian.Uint32(e.data[pos:pos+4]) <= ip32 {
+			low = mid
+		} else {
+			high = mid - 1
 		}
 	}
-	if offset <= 0 {
-		return nil, errors.New("ip not found")
+	pos := e.indexStart + low*datIndexLen
+	if binary.LittleEndian.Uint32(e.data[pos:pos+4]) > ip32 {
+		return Location{}, ErrIPNotFound
+	}
+	offset := byte3ToUInt32(e.data[pos+4 : pos+7])
+	if offset == 0 || offset >= e.dataLen || e.dataLen-offset <= 4 || binary.LittleEndian.Uint32(e.data[offset:offset+4]) < ip32 {
+		return Location{}, ErrIPNotFound
 	}
 	posM := offset + 4
-	mode := c.data[posM]
+	var rawAddr []byte
 	var ispPos uint32
-	var addr, isp string
-	switch mode {
+	switch e.data[posM] {
 	case redirectMode1:
-		posC := byte3ToUInt32(c.data[posM+1 : posM+4])
-		mode = c.data[posC]
-		posCA := posC
-		if mode == redirectMode2 {
-			posCA = byte3ToUInt32(c.data[posC+1 : posC+4])
-			posC += 4
+		posC, ok := e.readUint24(posM + 1)
+		if !ok || posC >= e.dataLen {
+			return Location{}, ErrInvalidData
 		}
-		for i := posCA; i < c.dataLen; i++ {
-			if c.data[i] == 0 {
-				addr = string(c.data[posCA:i])
-				break
+		if e.data[posC] == redirectMode2 {
+			posCA, ok := e.readUint24(posC + 1)
+			if !ok {
+				return Location{}, ErrInvalidData
 			}
+			rawAddr, _ = e.readBytes(posCA)
+			ispPos = posC + 4
+		} else {
+			rawAddr, ispPos = e.readBytes(posC)
 		}
-		if mode != redirectMode2 {
-			posC += uint32(len(addr) + 1)
-		}
-		ispPos = posC
 	case redirectMode2:
-		posCA := byte3ToUInt32(c.data[posM+1 : posM+4])
-		for i := posCA; i < c.dataLen; i++ {
-			if c.data[i] == 0 {
-				addr = string(c.data[posCA:i])
-				break
-			}
+		posCA, ok := e.readUint24(posM + 1)
+		if !ok {
+			return Location{}, ErrInvalidData
 		}
+		rawAddr, _ = e.readBytes(posCA)
 		ispPos = offset + 8
 	default:
-		posCA := offset + 4
-		for i := posCA; i < c.dataLen; i++ {
-			if c.data[i] == 0 {
-				addr = string(c.data[posCA:i])
-				break
-			}
+		rawAddr, ispPos = e.readBytes(posM)
+	}
+	var addrText, ispText string
+	if len(rawAddr) > 0 {
+		addrText = gb18030Decode(rawAddr)
+	}
+	if ispPos > 0 && ispPos < e.dataLen {
+		ispMode := e.data[ispPos]
+		if ispMode == redirectMode1 || ispMode == redirectMode2 {
+			ispPos, _ = e.readUint24(ispPos + 1)
 		}
-		ispPos = offset + uint32(5+len(addr))
-	}
-	if addr != "" {
-		addr = strings.TrimSpace(gb18030Decode([]byte(addr)))
-	}
-	ispMode := c.data[ispPos]
-	if ispMode == redirectMode1 || ispMode == redirectMode2 {
-		ispPos = byte3ToUInt32(c.data[ispPos+1 : ispPos+4])
-	}
-	if ispPos > 0 {
-		for i := ispPos; i < c.dataLen; i++ {
-			if c.data[i] == 0 {
-				isp = string(c.data[ispPos:i])
-				if isp != "" {
-					if strings.Contains(isp, "CZ88.NET") {
-						isp = ""
-					} else {
-						isp = strings.TrimSpace(gb18030Decode([]byte(isp)))
-					}
-				}
-				break
+		if ispPos > 0 && ispPos < e.dataLen {
+			rawISP, _ := e.readBytes(ispPos)
+			if len(rawISP) > 0 && !bytes.Contains(rawISP, cz88Flag) {
+				ispText = gb18030Decode(rawISP)
 			}
 		}
 	}
-	location = SplitResult(addr, isp, ipv4)
-	return location, nil
+	return splitLocation(addrText, ispText, rawIP), nil
 }
