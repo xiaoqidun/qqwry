@@ -1,5 +1,5 @@
 # QQWry [![Go Reference](https://pkg.go.dev/badge/github.com/xiaoqidun/qqwry.svg)](https://pkg.go.dev/github.com/xiaoqidun/qqwry)
-高性能、跨平台、纯 Go 语言纯真 IP 离线查询库
+高性能、跨平台、纯 Go 语言纯真 IP 数据查询库
 
 # 使用须知
 1. dat格式仅支持ipv4查询
