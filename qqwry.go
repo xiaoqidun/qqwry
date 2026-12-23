@@ -24,6 +24,7 @@ const (
 const (
 	defaultCacheCapacity = 10000
 	defaultLanguage      = "CN"
+	maxIPDBMetaLength    = 1 << 20
 )
 
 // 顶层导出哨兵错误
@@ -50,7 +51,7 @@ var (
 	ErrNilArgument = errors.New("nil argument")
 )
 
-var ipdbMagic = []byte("build")
+var ipdbMagic = []byte(`"build"`)
 
 // Option 配置IP查询客户端初始化参数
 type Option func(*clientConfig)
@@ -138,10 +139,11 @@ func isIPDBHeader(data []byte) bool {
 		return false
 	}
 	metaLen := binary.BigEndian.Uint32(data[0:4])
-	if metaLen < 2 || uint64(4)+uint64(metaLen) > uint64(len(data)) {
+	if metaLen < 2 || metaLen > maxIPDBMetaLength || uint64(4)+uint64(metaLen) > uint64(len(data)) {
 		return false
 	}
-	return data[4] == '{' && bytes.Contains(data[4:4+metaLen], ipdbMagic)
+	meta := data[4 : 4+metaLen]
+	return meta[0] == '{' && meta[len(meta)-1] == '}' && bytes.Contains(meta, ipdbMagic)
 }
 
 // DetectFormatBytes 探测字节切片对应的纯真IP数据库格式标识（dat/ipdb）
@@ -336,6 +338,18 @@ func (c *Client) ReloadReader(r io.Reader) error {
 	return c.ReloadBytes(data)
 }
 
+// canonicalIP 返回规范化的IP字符串，与原串一致时复用原串避免分配
+// 入参: addr 已Unmap的netip.Addr, rawIP 可选原始IP字符串
+// 返回: string 规范化IP字符串
+func canonicalIP(addr netip.Addr, rawIP string) string {
+	var buf [64]byte
+	keyBytes := addr.AppendTo(buf[:0])
+	if len(rawIP) == len(keyBytes) && string(keyBytes) == rawIP {
+		return rawIP
+	}
+	return string(keyBytes)
+}
+
 // queryAddr 使用规范化的netip.Addr执行缓存与引擎查询
 // 入参: st 客户端状态快照, addr 已解析的netip.Addr, rawIP 可选原始IP字符串
 // 返回: Location 位置信息, error 查询错误
@@ -429,7 +443,8 @@ func (c *Client) queryIPDat(ipv4 string) (location *Location, err error) {
 	if err != nil {
 		return nil, ErrInvalidIPv4
 	}
-	loc, err := eng.query(parsed, ipv4)
+	parsed = parsed.Unmap()
+	loc, err := eng.query(parsed, canonicalIP(parsed, ipv4))
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +467,8 @@ func (c *Client) queryIPIpdb(ip string) (location *Location, err error) {
 	if err != nil {
 		return nil, ErrInvalidIP
 	}
-	loc, err := eng.query(parsed, ip)
+	parsed = parsed.Unmap()
+	loc, err := eng.query(parsed, canonicalIP(parsed, ip))
 	if err != nil {
 		return nil, err
 	}

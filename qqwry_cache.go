@@ -14,13 +14,13 @@ type cacheEntry struct {
 	value Location
 }
 
-// cacheShard 缓存分片，按128字节对齐避免多核伪共享
+// cacheShard 缓存分片，按128字节对齐且热字段集中于首条64字节缓存行
 type cacheShard struct {
 	lock     sync.RWMutex
-	entries  []cacheEntry
-	visited  []atomic.Bool
 	items    map[string]int
+	entries  []cacheEntry
 	capacity int
+	visited  []atomic.Bool
 	hand     int
 	count    int
 	_        [24]byte
@@ -126,7 +126,7 @@ func (c *Cache) setValue(key string, value Location) {
 	s := &c.shards[maphash.String(c.seed, key)&c.mask]
 	s.lock.Lock()
 	if s.items == nil {
-		s.items = make(map[string]int)
+		s.items = make(map[string]int, min(s.capacity, 16))
 	}
 	if idx, exists := s.items[key]; exists {
 		s.entries[idx].value = value

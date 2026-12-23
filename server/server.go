@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/xiaoqidun/qqwry"
 	"github.com/xiaoqidun/qqwry/assets"
@@ -17,15 +18,27 @@ type resp struct {
 	Message string          `json:"message"`
 }
 
+var client *qqwry.Client
+
 func init() {
-	qqwry.LoadData(assets.QQWryIpdb)
+	var err error
+	client, err = qqwry.OpenBytes(assets.QQWryIpdb)
+	if err != nil {
+		panic(err)
+	}
 }
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:80", "http server listen addr")
 	flag.Parse()
-	http.HandleFunc("/ip/", IpAPI)
-	if err := http.ListenAndServe(*listen, nil); err != nil {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ip/", IpAPI)
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		panic(err)
 	}
 }
@@ -40,11 +53,11 @@ func IpAPI(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	response := &resp{}
-	location, err := qqwry.QueryIP(ip)
+	location, err := client.Lookup(ip)
 	if err != nil {
 		response.Message = err.Error()
 	} else {
-		response.Data = location
+		response.Data = &location
 		response.Success = true
 	}
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")

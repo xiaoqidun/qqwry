@@ -8,16 +8,21 @@ import (
 	"github.com/xiaoqidun/qqwry/assets"
 )
 
+var client *qqwry.Client
+
 func init() {
-	qqwry.LoadData(assets.QQWryIpdb)
+	var err error
+	client, err = qqwry.OpenBytes(assets.QQWryIpdb, qqwry.WithNoCache())
+	if err != nil {
+		panic(err)
+	}
 }
 
 func main() {
 	if len(os.Args) < 2 {
 		return
 	}
-	queryIp := os.Args[1]
-	location, err := qqwry.QueryIP(queryIp)
+	location, err := client.Lookup(os.Args[1])
 	if err != nil {
 		fmt.Printf("错误：%v\n", err)
 		return

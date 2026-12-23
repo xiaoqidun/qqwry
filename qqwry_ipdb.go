@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/netip"
 	"time"
 )
@@ -12,6 +13,8 @@ const (
 	ipdbFlagIPv4 uint16 = 0x01
 	ipdbFlagIPv6 uint16 = 0x02
 )
+
+var ipdbTabSep = []byte{'\t'}
 
 // ipdbMeta 表示IPDB文件头JSON元数据
 type ipdbMeta struct {
@@ -27,10 +30,10 @@ type ipdbMeta struct {
 type ipdbEngine struct {
 	data       []byte
 	buildUnix  int64
+	nodeBytes  uint64
 	langOffset int
 	fieldCount int
 	nodeCount  uint32
-	nodeBytes  uint32
 	v4Offset   uint32
 	isIPv4     bool
 	isIPv6     bool
@@ -44,14 +47,14 @@ func newIPDBEngine(body []byte, language string) (*ipdbEngine, error) {
 		return nil, ErrInvalidData
 	}
 	metaLen := uint64(binary.BigEndian.Uint32(body[0:4]))
-	if metaLen == 0 || 4+metaLen > uint64(len(body)) {
+	if metaLen == 0 || metaLen > maxIPDBMetaLength || 4+metaLen > uint64(len(body)) {
 		return nil, ErrInvalidData
 	}
 	var meta ipdbMeta
 	if err := json.Unmarshal(body[4:4+metaLen], &meta); err != nil {
 		return nil, ErrInvalidData
 	}
-	if meta.NodeCount <= 0 || meta.TotalSize <= 0 || len(meta.Languages) == 0 || len(meta.Fields) == 0 {
+	if meta.NodeCount <= 0 || uint64(meta.NodeCount) > math.MaxUint32 || meta.TotalSize <= 0 || len(meta.Languages) == 0 || len(meta.Fields) == 0 {
 		return nil, ErrInvalidData
 	}
 	if 4+metaLen+uint64(meta.TotalSize) != uint64(len(body)) {
@@ -71,10 +74,10 @@ func newIPDBEngine(body []byte, language string) (*ipdbEngine, error) {
 	e := &ipdbEngine{
 		data:       body[4+metaLen:],
 		buildUnix:  meta.Build,
+		nodeBytes:  nodeBytes,
 		langOffset: langOffset,
 		fieldCount: len(meta.Fields),
 		nodeCount:  uint32(meta.NodeCount),
-		nodeBytes:  uint32(nodeBytes),
 		isIPv4:     (meta.IPVersion & ipdbFlagIPv4) == ipdbFlagIPv4,
 		isIPv6:     (meta.IPVersion & ipdbFlagIPv6) == ipdbFlagIPv6,
 	}
@@ -159,7 +162,7 @@ func (e *ipdbEngine) findNode6(ip16 [16]byte) (uint32, error) {
 // 入参: node 命中节点值
 // 返回: []byte 原始制表符分隔记录, error 边界或数据错误
 func (e *ipdbEngine) resolve(node uint32) ([]byte, error) {
-	resolved := uint64(node-e.nodeCount) + uint64(e.nodeBytes)
+	resolved := uint64(node-e.nodeCount) + e.nodeBytes
 	if resolved+2 > uint64(len(e.data)) {
 		return nil, ErrInvalidData
 	}
@@ -176,47 +179,24 @@ func (e *ipdbEngine) resolve(node uint32) ([]byte, error) {
 func (e *ipdbEngine) extractPair(record []byte) (addrText string, ispText string, err error) {
 	rest := record
 	for i := 0; i < e.langOffset; i++ {
-		idx := bytes.IndexByte(rest, '\t')
-		if idx < 0 {
+		_, after, found := bytes.Cut(rest, ipdbTabSep)
+		if !found {
 			return "", "", ErrInvalidData
 		}
-		rest = rest[idx+1:]
+		rest = after
 	}
 	var rawAddr, rawISP []byte
-	remFields := e.fieldCount
-	if remFields > 0 {
-		if idx := bytes.IndexByte(rest, '\t'); idx >= 0 {
-			rawAddr = rest[:idx]
-			rest = rest[idx+1:]
-		} else {
-			if remFields > 1 {
-				return "", "", ErrInvalidData
-			}
-			rawAddr = rest
-			rest = nil
-		}
-		remFields--
-	}
-	if remFields > 0 {
-		if idx := bytes.IndexByte(rest, '\t'); idx >= 0 {
-			rawISP = rest[:idx]
-			rest = rest[idx+1:]
-		} else {
-			if remFields > 1 {
-				return "", "", ErrInvalidData
-			}
-			rawISP = rest
-			rest = nil
-		}
-		remFields--
-	}
-	for remFields > 1 {
-		idx := bytes.IndexByte(rest, '\t')
-		if idx < 0 {
+	for i := 0; i < e.fieldCount; i++ {
+		col, after, found := bytes.Cut(rest, ipdbTabSep)
+		if !found && i < e.fieldCount-1 {
 			return "", "", ErrInvalidData
 		}
-		rest = rest[idx+1:]
-		remFields--
+		if i == 0 {
+			rawAddr = col
+		} else if i == 1 {
+			rawISP = col
+		}
+		rest = after
 	}
 	if len(rawAddr) > 0 {
 		addrText = string(rawAddr)
